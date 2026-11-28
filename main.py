@@ -12,6 +12,7 @@ from config import (
     SILHOUETTE_SCALE,
     VIRTUAL_H,
     VIRTUAL_W,
+    GameSettings,
 )
 from game import EsquivaLaSiluetaGame
 from segmentation import SilhouetteSegmenter
@@ -61,11 +62,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=VIRTUAL_H,
         help=f"Alto virtual del área de juego (por defecto: {VIRTUAL_H}).",
     )
+    parser.add_argument(
+        "--difficulty",
+        choices=("classic", "challenge"),
+        default="classic",
+        help="Preset inicial de dificultad: 'classic' (Clásico/Normal) o 'challenge' (Desafío/Mejorado).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    settings = GameSettings()
+    settings.apply_preset(args.difficulty)
     segmenter = SilhouetteSegmenter(
         camera_index=args.camera,
         display_size=(args.width, args.height),
@@ -79,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             width=args.width,
             height=args.height,
             fullscreen=not args.windowed,
+            settings=settings,
         )
         game.run()
     finally:

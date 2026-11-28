@@ -16,6 +16,8 @@ from config import (
     COLOR_LASER_WARN,
     COLOR_ORB_GOLD,
     COLOR_ORB_HEAL,
+    COLOR_ORB_RAINBOW,
+    COLOR_ORB_SHIELD,
     COLOR_SAFE,
     COLOR_TEXT,
     LASER_WARNING_DURATION,
@@ -76,6 +78,8 @@ class Meteor(Obstacle):
         vy: float = 240.0,
         rng: Optional[random.Random] = None,
         screen_size: tuple[int, int] = (WINDOW_WIDTH, WINDOW_HEIGHT),
+        explosive: bool = False,
+        explode_y: Optional[float] = None,
     ) -> None:
         super().__init__()
         self.x = float(x)
@@ -87,6 +91,11 @@ class Meteor(Obstacle):
         self.angle = 0.0
         self.rot_speed = (rng.uniform(-2.6, 2.6) if rng else 1.5)
         self.trail: list[tuple[float, float]] = []
+        self.exploded = False
+        self.explosive = bool(explosive)
+        self.explode_y = (
+            float(explode_y) if explode_y is not None else self._screen_h * 0.58
+        )
 
         # Build irregular polygon radii for distinctive rocky silhouette
         r_gen = rng if rng is not None else random
@@ -127,7 +136,10 @@ class Meteor(Obstacle):
             self.x = float(self._screen_w - self.radius - 8)
             self.vx = -abs(self.vx)
 
-        if self.y - self.radius > self._screen_h + 30:
+        if self.explosive and self.y >= self.explode_y:
+            self.alive = False
+            self.exploded = True
+        elif self.y - self.radius > self._screen_h + 30:
             self.alive = False
 
     def draw(self, surface: pygame.Surface) -> None:
@@ -135,7 +147,8 @@ class Meteor(Obstacle):
         for idx, (tx, ty) in enumerate(self.trail):
             frac = (idx + 1) / (len(self.trail) + 1)
             r = max(4, int(self.radius * 0.55 * frac))
-            pygame.draw.circle(surface, (165, 35, 70), (int(tx), int(ty)), r)
+            trail_col = (210, 95, 45) if self.explosive else (165, 35, 70)
+            pygame.draw.circle(surface, trail_col, (int(tx), int(ty)), r)
 
         # Outer aura
         gw, gh = self._glow_surf.get_size()
@@ -143,8 +156,11 @@ class Meteor(Obstacle):
 
         # Asteroid body + glowing neon rim
         pts = self._world_points()
-        pygame.draw.polygon(surface, (145, 24, 58), pts)
-        pygame.draw.polygon(surface, COLOR_DANGER, pts, width=3)
+        body_col = (175, 55, 28) if self.explosive else (145, 24, 58)
+        rim_col = (255, 195, 65) if self.explosive else COLOR_DANGER
+        core_col = (255, 228, 120) if self.explosive else (255, 165, 90)
+        pygame.draw.polygon(surface, body_col, pts)
+        pygame.draw.polygon(surface, rim_col, pts, width=3)
 
         # Hot inner core
         inner_pts = [
@@ -154,7 +170,7 @@ class Meteor(Obstacle):
             )
             for px, py in pts
         ]
-        pygame.draw.polygon(surface, (255, 165, 90), inner_pts)
+        pygame.draw.polygon(surface, core_col, inner_pts)
 
     def compute_overlap(
         self, player_mask: np.ndarray, total_player_px: Optional[int] = None
@@ -182,6 +198,70 @@ class Meteor(Obstacle):
         if not self.is_dangerous_now():
             return False
         return math.hypot(cx - self.x, cy - self.y) <= (self.radius * 0.90 + radius)
+
+
+class MeteorShard(Obstacle):
+    """Small fragment released by an exploding meteor; deals half a heart."""
+
+    is_hazard = True
+    damage = 0.5
+
+    def __init__(
+        self,
+        x: float,
+        y: float,
+        vx: float,
+        vy: float,
+        radius: int = 10,
+        screen_size: tuple[int, int] = (WINDOW_WIDTH, WINDOW_HEIGHT),
+    ) -> None:
+        super().__init__()
+        self.x, self.y = float(x), float(y)
+        self.vx, self.vy = float(vx), float(vy)
+        self.radius = int(radius)
+        self._screen_w, self._screen_h = screen_size
+        self.angle = 0.0
+        self.spin = 4.0 if vx >= 0 else -4.0
+
+    def update(self, dt: float) -> None:
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+        self.vy += 115.0 * dt
+        self.angle += self.spin * dt
+        self.vx *= 0.995
+        if (
+            self.x < -self.radius - 20
+            or self.x > self._screen_w + self.radius + 20
+            or self.y > self._screen_h + self.radius + 30
+            or self.y < -self.radius - 30
+        ):
+            self.alive = False
+
+    def draw(self, surface: pygame.Surface) -> None:
+        if not self.alive:
+            return
+        r = self.radius
+        points = []
+        for i, scale in enumerate((1.0, 0.72, 0.9, 0.65, 0.95)):
+            a = self.angle + i * (2.0 * math.pi / 5.0)
+            points.append(
+                (self.x + math.cos(a) * r * scale, self.y + math.sin(a) * r * scale)
+            )
+        pygame.draw.polygon(surface, (190, 75, 55), points)
+        pygame.draw.polygon(surface, (255, 175, 105), points, width=2)
+        pygame.draw.circle(
+            surface, (255, 220, 160), (int(self.x), int(self.y)), max(2, r // 4)
+        )
+
+    def compute_overlap(
+        self, player_mask: np.ndarray, total_player_px: Optional[int] = None
+    ) -> int:
+        return 0
+
+    def collides_with_circle(self, cx: float, cy: float, radius: float) -> bool:
+        if not self.is_dangerous_now():
+            return False
+        return math.hypot(cx - self.x, cy - self.y) <= (self.radius + radius)
 
 
 class Laser(Obstacle):
@@ -350,6 +430,108 @@ class Laser(Obstacle):
         if self.orientation == "horizontal":
             return abs(cy - self.pos) <= (half + radius)
         return abs(cx - self.pos) <= (half + radius)
+
+
+class SideBolt(Obstacle):
+    """Telegraphed horizontal energy bolt streaking from left or right screen edge."""
+
+    is_hazard = True
+
+    def __init__(
+        self,
+        side: str,
+        y: float,
+        speed: float = 950.0,
+        warning_duration: float = 1.1,
+        length: int = 430,
+        thickness: int = 34,
+        screen_size: tuple[int, int] = (WINDOW_WIDTH, WINDOW_HEIGHT),
+    ) -> None:
+        super().__init__()
+        if side not in ("left", "right"):
+            raise ValueError(f"Unsupported side: {side}")
+        self.side = side
+        self.y = float(y)
+        self.speed = float(speed)
+        self.length = int(length)
+        self.thickness = int(thickness)
+        self.warning_duration = float(warning_duration)
+        self._screen_w, self._screen_h = screen_size
+        self.state = "WARNING"
+        self.timer = self.warning_duration
+        self.anim_time = 0.0
+        self.x = float(-self.length if side == "left" else self._screen_w)
+
+    def is_dangerous_now(self) -> bool:
+        return self.alive and self.state == "ACTIVE"
+
+    def update(self, dt: float) -> None:
+        self.just_activated = False
+        self.anim_time += dt
+        if self.state == "WARNING":
+            self.timer -= dt
+            if self.timer <= 0.0:
+                self.state = "ACTIVE"
+                self.just_activated = True
+        else:
+            direction = 1.0 if self.side == "left" else -1.0
+            self.x += direction * self.speed * dt
+            if (self.side == "left" and self.x > self._screen_w) or (
+                self.side == "right" and self.x + self.length < 0
+            ):
+                self.alive = False
+
+    def _rect(self) -> pygame.Rect:
+        return pygame.Rect(
+            int(self.x),
+            int(self.y - self.thickness / 2),
+            self.length,
+            self.thickness,
+        )
+
+    def draw(self, surface: pygame.Surface) -> None:
+        if not self.alive:
+            return
+        y = int(self.y)
+        if self.state == "WARNING":
+            pulse = math.sin(self.anim_time * 18.0) > -0.1
+            color = COLOR_LASER_WARN if pulse else (150, 75, 55)
+            pygame.draw.line(surface, color, (0, y), (self._screen_w, y), 2)
+            for x in range(0, self._screen_w, 42):
+                pygame.draw.line(surface, color, (x, y), (x + 20, y), 3)
+            label = _get_font(15).render(
+                f"RAYO LATERAL {max(0.0, self.timer):.1f}s", True, (255, 225, 160)
+            )
+            rect = label.get_rect(center=(self._screen_w // 2, max(120, y - 30)))
+            pygame.draw.rect(surface, (25, 12, 20), rect.inflate(14, 7), border_radius=5)
+            surface.blit(label, rect)
+            return
+
+        rect = self._rect()
+        glow = pygame.Surface((rect.w, rect.h + 18), pygame.SRCALPHA)
+        glow.fill((255, 35, 65, 80))
+        surface.blit(glow, (rect.x, rect.y - 9))
+        pygame.draw.rect(surface, COLOR_LASER, rect, border_radius=self.thickness // 2)
+        core = rect.inflate(0, -int(self.thickness * 0.58))
+        pygame.draw.rect(
+            surface, (255, 245, 245), core, border_radius=max(2, core.h // 2)
+        )
+        head_x = rect.right if self.side == "left" else rect.left
+        pygame.draw.circle(surface, (255, 255, 255), (head_x, y), self.thickness // 2 + 2)
+        pygame.draw.circle(surface, COLOR_LASER, (head_x, y), self.thickness // 2 + 2, 3)
+
+    def compute_overlap(
+        self, player_mask: np.ndarray, total_player_px: Optional[int] = None
+    ) -> int:
+        return 0
+
+    def collides_with_circle(self, cx: float, cy: float, radius: float) -> bool:
+        if not self.is_dangerous_now():
+            return False
+        rect = self._rect()
+        nearest_x = max(rect.left, min(cx, rect.right))
+        nearest_y = max(rect.top, min(cy, rect.bottom))
+        return math.hypot(cx - nearest_x, cy - nearest_y) <= radius
 
 
 class SafeZoneWall(Obstacle):
@@ -597,7 +779,7 @@ class Orb(Obstacle):
         lifetime: float = 8.0,
     ) -> None:
         super().__init__()
-        if kind not in ("gold", "heal"):
+        if kind not in ("gold", "heal", "shield", "rainbow"):
             raise ValueError(f"Unknown orb kind: {kind}")
         self.base_x = float(x)
         self.base_y = float(y)
@@ -610,19 +792,46 @@ class Orb(Obstacle):
         self._phase = random.uniform(0.0, math.tau)
         self.grabbed_by: Optional[str] = None
 
-        color = COLOR_ORB_GOLD if kind == "gold" else COLOR_ORB_HEAL
+        color = {
+            "gold": COLOR_ORB_GOLD,
+            "heal": COLOR_ORB_HEAL,
+            "shield": COLOR_ORB_SHIELD,
+            "rainbow": COLOR_ORB_RAINBOW,
+        }[kind]
         pad = 16
         size = (self.radius + pad) * 2
         self._sprite = pygame.Surface((size, size), pygame.SRCALPHA)
         center = (size // 2, size // 2)
-        pygame.draw.circle(self._sprite, (*color, 45), center, self.radius + pad)
-        pygame.draw.circle(self._sprite, (*color, 95), center, self.radius + 6)
-        pygame.draw.circle(self._sprite, color, center, self.radius)
-        pygame.draw.circle(self._sprite, (255, 255, 255), center, self.radius, width=2)
+        if kind == "rainbow":
+            rainbow = [
+                (255, 65, 85),
+                (255, 155, 55),
+                (255, 225, 65),
+                (65, 220, 120),
+                (65, 170, 255),
+                (165, 95, 255),
+            ]
+            pygame.draw.circle(
+                self._sprite, (255, 255, 255, 35), center, self.radius + pad
+            )
+            for idx, ring_color in enumerate(rainbow):
+                ring_radius = self.radius - idx * 3
+                if ring_radius > 2:
+                    pygame.draw.circle(self._sprite, ring_color, center, ring_radius)
+            pygame.draw.circle(self._sprite, (255, 255, 255), center, 6)
+        else:
+            pygame.draw.circle(self._sprite, (*color, 45), center, self.radius + pad)
+            pygame.draw.circle(self._sprite, (*color, 95), center, self.radius + 6)
+            pygame.draw.circle(self._sprite, color, center, self.radius)
+            pygame.draw.circle(
+                self._sprite, (255, 255, 255), center, self.radius, width=2
+            )
 
     def pull_toward(self, target_x: float, target_y: float, dt: float) -> None:
         """Magnetically pull the orb toward an active closed fist."""
-        blend = min(1.0, max(0.0, dt * 16.0))
+        blend = 1.0 if dt <= 0.0 else min(1.0, 1.0 - math.exp(-38.0 * dt))
+        if math.hypot(target_x - self.x, target_y - self.y) < 6.0:
+            blend = 1.0
         self.x += (target_x - self.x) * blend
         self.y += (target_y - self.y) * blend
         self.base_x = self.x
@@ -657,12 +866,25 @@ class Orb(Obstacle):
         sw, sh = self._sprite.get_size()
         surface.blit(self._sprite, (int(self.x - sw // 2), int(self.y - sh // 2)))
 
+        cx, cy = int(self.x), int(self.y)
         if self.kind == "heal":
-            cx, cy = int(self.x), int(self.y)
             pygame.draw.rect(surface, (255, 255, 255), (cx - 3, cy - 10, 6, 20), border_radius=2)
             pygame.draw.rect(surface, (255, 255, 255), (cx - 10, cy - 3, 20, 6), border_radius=2)
+        elif self.kind == "shield":
+            pts = [
+                (cx, cy - 12),
+                (cx + 10, cy - 7),
+                (cx + 9, cy + 4),
+                (cx, cy + 12),
+                (cx - 9, cy + 4),
+                (cx - 10, cy - 7),
+            ]
+            pygame.draw.polygon(surface, (235, 248, 255), pts)
+            pygame.draw.polygon(surface, COLOR_ORB_SHIELD, pts, width=2)
+        elif self.kind == "rainbow":
+            label = _get_font(17, True).render("+2", True, (255, 255, 255))
+            surface.blit(label, label.get_rect(center=(cx, cy)))
         else:
-            cx, cy = int(self.x), int(self.y)
             pts = [
                 (cx, cy - 11),
                 (cx + 9, cy),

@@ -1,4 +1,4 @@
-"""Webcam capture, MediaPipe Segmentation + Pose + Hands tracking, and neon rendering."""
+"""Webcam capture, staggered MediaPipe Segmentation + Pose tracking, and neon rendering."""
 
 from __future__ import annotations
 
@@ -21,14 +21,18 @@ from config import (
     CAMERA_WIDTH,
     CHEST_DROP_RATIO,
     COLOR_BG,
-    CORE_LERP_ALPHA,
+    CORE_LERP_FAST_DIST,
+    CORE_LERP_MAX,
+    CORE_LERP_MIN,
+    CORE_LERP_SLOW_DIST,
     CORE_RADIUS,
+    HANDS_JOIN_DIST_NORM,
+    HANDS_JOIN_ENTER_FRAMES,
+    HANDS_JOIN_EXIT_FRAMES,
+    HANDS_RELEASE_DIST_NORM,
     HAND_LERP_ALPHA,
     HAND_LOST_GRACE_FRAMES,
-    HAND_MIN_DETECTION_CONF,
-    HAND_MIN_TRACKING_CONF,
-    HAND_MODEL_PATH,
-    HAND_MODEL_URL,
+    HAND_POSE_MIN_VISIBILITY,
     LIMB_LERP_ALPHA,
     LIMB_MIN_VISIBILITY,
     MASK_CENTROID_MIN_PIXELS,
@@ -36,10 +40,13 @@ from config import (
     MASK_THRESHOLD,
     MODEL_PATH,
     MODEL_URL,
+    POSE_HEIGHT,
     POSE_MIN_TRACKING_CONF,
     POSE_MIN_VISIBILITY,
     POSE_MODEL_PATH,
     POSE_MODEL_URL,
+    POSE_WIDTH,
+    SEG_FRAME_STRIDE,
     SEG_HEIGHT,
     SEG_WIDTH,
     SILHOUETTE_SCALE,
@@ -77,10 +84,20 @@ _TINT_PALETTES = {
         "glow": np.array([0.12, 0.95, 0.52], dtype=np.float32),
         "edge": np.array([195, 255, 225], dtype=np.uint8),
     },
+    "shield_glow": {
+        "fill": np.array([60, 140, 245], dtype=np.uint8),
+        "glow": np.array([0.18, 0.55, 1.0], dtype=np.float32),
+        "edge": np.array([200, 230, 255], dtype=np.uint8),
+    },
     "gold_glow": {
         "fill": np.array([245, 198, 42], dtype=np.uint8),
         "glow": np.array([0.98, 0.78, 0.15], dtype=np.float32),
         "edge": np.array([255, 245, 180], dtype=np.uint8),
+    },
+    "rainbow_glow": {
+        "fill": np.array([255, 105, 220], dtype=np.uint8),
+        "glow": np.array([0.95, 0.35, 0.82], dtype=np.float32),
+        "edge": np.array([255, 225, 250], dtype=np.uint8),
     },
 }
 
@@ -99,29 +116,28 @@ _LIMB_CONNECTIONS = (
     (26, 28),
 )
 
-# Hand landmark indices for palm center and fist detection
-_PALM_INDICES = (0, 5, 9, 13, 17)
-_FINGER_TRIPLETS = (
-    (5, 6, 8),    # Index
-    (9, 10, 12),  # Middle
-    (13, 14, 16), # Ring
-    (17, 18, 20), # Pinky
-)
+# Pose hand landmark indices
+_POSE_LEFT_WRIST = 15
+_POSE_RIGHT_WRIST = 16
+_POSE_LEFT_INDEX = 19
+_POSE_RIGHT_INDEX = 20
+
+_ASPECT_Y_SCALE = float(VIRTUAL_H) / float(VIRTUAL_W)
 
 
 @dataclass
 class HandState:
-    """Tracked hand cursor and fist gesture state in virtual canvas coordinates."""
+    """Tracked Pose hand cursor and two-hands-joined grab state in virtual coords."""
 
-    hand_id: str
+    hand_id: str  # "Left" or "Right"
     pos: tuple[float, float]
-    is_fist: bool
+    is_joined: bool = False
     confidence: float = 1.0
 
 
 @dataclass
 class TrackingFrame:
-    """Snapshot of stylized silhouette, binary mask, chest core, limbs, and hands."""
+    """Snapshot of silhouette, binary mask, Vital Core, Pose limbs, and two-hand grab."""
 
     binary_mask: np.ndarray
     stylized_rgb: np.ndarray
@@ -136,6 +152,10 @@ class TrackingFrame:
         default_factory=list
     )
     limb_joints: list[tuple[float, float]] = field(default_factory=list)
+    hands_joined: bool = False
+    grab_pos: Optional[tuple[float, float]] = None
+    hands_norm_dist: Optional[float] = None
+    capture_fps: float = 0.0
 
 
 def _landmark_xy(lm: Any) -> tuple[float, float]:
@@ -145,29 +165,88 @@ def _landmark_xy(lm: Any) -> tuple[float, float]:
     return float(lm[0]), float(lm[1])
 
 
-def detect_fist(landmarks: Sequence[Any]) -> bool:
-    """Return True if at least 3 of 4 non-thumb fingers are curled toward the wrist."""
-    if landmarks is None or len(landmarks) < 21:
-        return False
+def _is_valid_pose_lm(
+    lm: Any, min_visibility: float
+) -> Optional[tuple[float, float]]:
+    """Return normalized (x, y) if Pose landmark passes visibility and bounds."""
+    vis = getattr(lm, "visibility", 1.0)
+    vis_val = float(1.0 if vis is None else vis)
+    if vis_val < min_visibility:
+        return None
+    nx, ny = _landmark_xy(lm)
+    if -0.10 <= nx <= 1.10 and -0.10 <= ny <= 1.10:
+        return nx, ny
+    return None
 
-    wx, wy = _landmark_xy(landmarks[0])
-    mx, my = _landmark_xy(landmarks[9])
-    palm_size = max(math.hypot(mx - wx, my - wy), 1e-5)
 
-    curled = 0
-    for mcp_idx, pip_idx, tip_idx in _FINGER_TRIPLETS:
-        mcx, mcy = _landmark_xy(landmarks[mcp_idx])
-        pix, piy = _landmark_xy(landmarks[pip_idx])
-        tix, tiy = _landmark_xy(landmarks[tip_idx])
+def _iso_norm_dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Compute aspect-corrected normalized Euclidean distance (in frame-width units)."""
+    return math.hypot(a[0] - b[0], (a[1] - b[1]) * _ASPECT_Y_SCALE)
 
-        d_tip = math.hypot(tix - wx, tiy - wy)
-        d_mcp = math.hypot(mcx - wx, mcy - wy)
-        d_pip = math.hypot(pix - wx, piy - wy)
 
-        if (d_tip < d_mcp) or (d_tip < d_mcp + 0.12 * palm_size and d_tip < d_pip):
-            curled += 1
+def compute_adaptive_core_alpha(dist: float) -> float:
+    """Adaptive Lerp alpha: gentle (0.30) when still, fast (0.85) on rapid dodges."""
+    if dist <= CORE_LERP_SLOW_DIST:
+        return CORE_LERP_MIN
+    if dist >= CORE_LERP_FAST_DIST:
+        return CORE_LERP_MAX
+    frac = (dist - CORE_LERP_SLOW_DIST) / max(
+        1e-5, CORE_LERP_FAST_DIST - CORE_LERP_SLOW_DIST
+    )
+    return CORE_LERP_MIN + frac * (CORE_LERP_MAX - CORE_LERP_MIN)
 
-    return curled >= 3
+
+def extract_pose_hands(
+    pose_lms: Optional[Sequence[Any]],
+    min_visibility: float = HAND_POSE_MIN_VISIBILITY,
+) -> tuple[
+    Optional[tuple[float, float]],
+    Optional[tuple[float, float]],
+    Optional[float],
+]:
+    """Extract normalized left/right hand centers and min isotropic distance from Pose."""
+    if pose_lms is None or len(pose_lms) <= _POSE_RIGHT_WRIST:
+        return None, None, None
+
+    lw = _is_valid_pose_lm(pose_lms[_POSE_LEFT_WRIST], min_visibility)
+    rw = _is_valid_pose_lm(pose_lms[_POSE_RIGHT_WRIST], min_visibility)
+    li = (
+        _is_valid_pose_lm(pose_lms[_POSE_LEFT_INDEX], min_visibility)
+        if len(pose_lms) > _POSE_LEFT_INDEX
+        else None
+    )
+    ri = (
+        _is_valid_pose_lm(pose_lms[_POSE_RIGHT_INDEX], min_visibility)
+        if len(pose_lms) > _POSE_RIGHT_INDEX
+        else None
+    )
+
+    if lw is not None and li is not None:
+        left_hand: Optional[tuple[float, float]] = (
+            0.5 * (lw[0] + li[0]),
+            0.5 * (lw[1] + li[1]),
+        )
+    else:
+        left_hand = lw if lw is not None else li
+
+    if rw is not None and ri is not None:
+        right_hand: Optional[tuple[float, float]] = (
+            0.5 * (rw[0] + ri[0]),
+            0.5 * (rw[1] + ri[1]),
+        )
+    else:
+        right_hand = rw if rw is not None else ri
+
+    min_dist: Optional[float] = None
+    if left_hand is not None and right_hand is not None:
+        dists = [_iso_norm_dist(left_hand, right_hand)]
+        if lw is not None and rw is not None:
+            dists.append(_iso_norm_dist(lw, rw))
+        if li is not None and ri is not None:
+            dists.append(_iso_norm_dist(li, ri))
+        min_dist = min(dists)
+
+    return left_hand, right_hand, min_dist
 
 
 def ensure_model_downloaded(
@@ -217,13 +296,14 @@ def _aspect_fill_resize(
 
 
 class SilhouetteSegmenter:
-    """Real-time webcam/demo segmenter + Pose limbs + Hands fist gesture tracker."""
+    """High-FPS webcam/demo segmenter + Pose limbs, adaptive Core, and Two-Hands grab."""
 
     def __init__(
         self,
         camera_index: int = 0,
         display_size: tuple[int, int] = (VIRTUAL_W, VIRTUAL_H),
         seg_size: tuple[int, int] = (SEG_WIDTH, SEG_HEIGHT),
+        pose_size: tuple[int, int] = (POSE_WIDTH, POSE_HEIGHT),
         silhouette_scale: float = SILHOUETTE_SCALE,
         demo_mode: bool = False,
         auto_start: bool = True,
@@ -231,6 +311,7 @@ class SilhouetteSegmenter:
         self.camera_index = camera_index
         self._disp_w, self._disp_h = display_size
         self._seg_w, self._seg_h = seg_size
+        self._pose_w, self._pose_h = pose_size
         self._scale = float(np.clip(silhouette_scale, 0.45, 1.0))
         self.demo_mode = demo_mode
 
@@ -246,19 +327,32 @@ class SilhouetteSegmenter:
         self._thread: Optional[threading.Thread] = None
         self._cap: Optional[cv2.VideoCapture] = None
 
-        # MediaPipe segmentation, pose & hands backends
+        # MediaPipe Selfie Segmentation + Pose backends (MediaPipe Hands intentionally removed)
         self._backend: Optional[str] = None
         self._task_segmenter = None
         self._solution_segmenter = None
         self._pose_backend: Optional[str] = None
         self._pose_landmarker = None
         self._solution_pose = None
-        self._hand_backend: Optional[str] = None
-        self._hand_landmarker = None
-        self._solution_hands = None
         self._last_ts_ms = 0
 
-        # Smoothing and morphological kernels at seg_size
+        # Staggered inference & capture FPS telemetry
+        self._frame_count = 0
+        self._capture_timestamps: deque[float] = deque(maxlen=30)
+        self._capture_fps = 0.0
+        self._last_capture_ts = 0.0
+        self._mask_seq = 0
+        self._bg_seq = 0
+
+        # Render-side upscale cache (keyed by mask_seq / bg_seq)
+        self._cached_mask_key: Optional[tuple[int, str]] = None
+        self._cached_mask_data: Optional[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = None
+        self._cached_frame_key: Optional[tuple[int, int, bool, str, bool]] = None
+        self._cached_frame_data: Optional[tuple[np.ndarray, np.ndarray]] = None
+
+        # Smoothing and morphological kernels at seg_size (256x144)
         self._alpha = MASK_TEMPORAL_ALPHA
         self._threshold = MASK_THRESHOLD
         self._prev_conf: Optional[np.ndarray] = None
@@ -279,16 +373,22 @@ class SilhouetteSegmenter:
         self._tracking_source = "memory"
         self._core_trail: deque[tuple[float, float]] = deque(maxlen=10)
 
-        # Limb joint smoothing state (joint_idx -> (vx, vy), miss_count)
+        # Limb joint smoothing state
         self._limb_joints_smooth: dict[int, tuple[float, float]] = {}
         self._limb_miss_counts: dict[int, int] = {}
         self._limb_segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
         self._limb_joints: list[tuple[float, float]] = []
 
-        # Hand smoothing & grace-period tracking state
+        # Two-hands Pose tracking & join-gesture hysteresis
         self._hand_smooth: dict[str, HandState] = {}
         self._hand_miss_counts: dict[str, int] = {}
+        self._hand_vel: dict[str, tuple[float, float]] = {}
         self._hands: list[HandState] = []
+        self._hands_joined = False
+        self._join_enter_cnt = 0
+        self._join_exit_cnt = 0
+        self._grab_pos: Optional[tuple[float, float]] = None
+        self._hands_norm_dist: Optional[float] = None
 
         # Reusable full-resolution dark background template
         self._dark_bg_full = np.full(
@@ -299,7 +399,7 @@ class SilhouetteSegmenter:
         self._camera_ok = True if demo_mode else False
         self._error_msg = ""
 
-        # Demo silhouette and interactive hand state
+        # Demo silhouette and interactive two-hand state
         self._demo_x = 0.5
         self._demo_y = 0.64
         self._demo_crouch = False
@@ -308,7 +408,7 @@ class SilhouetteSegmenter:
         self._demo_target_y: Optional[float] = None
         self._demo_hand_x = 0.65
         self._demo_hand_y = 0.52
-        self._demo_fist = False
+        self._demo_grab = False
         self._demo_hands_override: Optional[list[HandState]] = None
         self._demo_bg_small = self._build_demo_background()
 
@@ -325,6 +425,16 @@ class SilhouetteSegmenter:
         """Configured scale factor for the segmented player silhouette."""
         return self._scale
 
+    @property
+    def capture_fps(self) -> float:
+        """Live capture + MediaPipe inference FPS (0.0 when camera stalls > 1.5s)."""
+        with self._lock:
+            fps = self._capture_fps
+            last_ts = self._last_capture_ts
+        if not self.demo_mode and last_ts > 0.0 and (time.perf_counter() - last_ts) > 1.5:
+            return 0.0
+        return fps
+
     def get_silhouette_bounds(self) -> tuple[int, int, int, int]:
         """Return (x, y, w, h) of the silhouette zone in logical display coords."""
         if self._scale >= 0.999:
@@ -334,6 +444,17 @@ class SilhouetteSegmenter:
         dw = int(round(self._sw * self._disp_w / self._seg_w))
         dh = self._disp_h - dy
         return (dx, dy, dw, dh)
+
+    def _place_scaled_rgb(self, raw_rgb_small: np.ndarray) -> np.ndarray:
+        """Place RGB thumbnail according to `silhouette_scale` without touching mask."""
+        if self._scale >= 0.999:
+            return raw_rgb_small
+        scaled_rgb = cv2.resize(
+            raw_rgb_small, (self._sw, self._sh), interpolation=cv2.INTER_AREA
+        )
+        placed_rgb = np.full((self._seg_h, self._seg_w, 3), COLOR_BG, dtype=np.uint8)
+        placed_rgb[self._sy : self._sy + self._sh, self._sx : self._sx + self._sw] = scaled_rgb
+        return placed_rgb
 
     def _place_scaled_silhouette(
         self, raw_mask_small: np.ndarray, raw_rgb_small: np.ndarray
@@ -349,12 +470,7 @@ class SilhouetteSegmenter:
         scaled_mask = np.where(scaled_mask > 127, np.uint8(255), np.uint8(0))
         placed_mask = np.zeros((self._seg_h, self._seg_w), dtype=np.uint8)
         placed_mask[self._sy : self._sy + self._sh, self._sx : self._sx + self._sw] = scaled_mask
-
-        scaled_rgb = cv2.resize(
-            raw_rgb_small, (self._sw, self._sh), interpolation=cv2.INTER_AREA
-        )
-        placed_rgb = np.full((self._seg_h, self._seg_w, 3), COLOR_BG, dtype=np.uint8)
-        placed_rgb[self._sy : self._sy + self._sh, self._sx : self._sx + self._sw] = scaled_rgb
+        placed_rgb = self._place_scaled_rgb(raw_rgb_small)
         return placed_mask, placed_rgb, raw_coverage
 
     def _build_demo_background(self) -> np.ndarray:
@@ -367,7 +483,7 @@ class SilhouetteSegmenter:
         return bg
 
     def _init_mediapipe(self) -> None:
-        """Initialize MediaPipe ImageSegmenter, PoseLandmarker, and HandLandmarker."""
+        """Initialize MediaPipe ImageSegmenter (256x144) and PoseLandmarker (320x180)."""
         tasks_error: Optional[Exception] = None
         try:
             model_path = ensure_model_downloaded(MODEL_PATH, MODEL_URL)
@@ -396,7 +512,7 @@ class SilhouetteSegmenter:
                     f"No se pudo inicializar MediaPipe Selfie Segmentation: {tasks_error}"
                 )
 
-        # Lightweight Pose tracker (for chest core & limb skeletal reinforcement)
+        # Lightweight Pose tracker (chest core, limbs, and two-hands grab)
         try:
             pose_path = ensure_model_downloaded(POSE_MODEL_PATH, POSE_MODEL_URL)
             pose_opts = mp.tasks.vision.PoseLandmarkerOptions(
@@ -425,35 +541,6 @@ class SilhouetteSegmenter:
                     self._pose_backend = "solutions"
                 except Exception:
                     self._pose_backend = None
-
-        # Lightweight Hands tracker (2 hands + fist gesture)
-        try:
-            hand_path = ensure_model_downloaded(HAND_MODEL_PATH, HAND_MODEL_URL)
-            hand_opts = mp.tasks.vision.HandLandmarkerOptions(
-                base_options=mp.tasks.BaseOptions(model_asset_path=str(hand_path)),
-                running_mode=mp.tasks.vision.RunningMode.VIDEO,
-                num_hands=2,
-                min_hand_detection_confidence=HAND_MIN_DETECTION_CONF,
-                min_hand_presence_confidence=HAND_MIN_DETECTION_CONF,
-                min_tracking_confidence=HAND_MIN_TRACKING_CONF,
-            )
-            self._hand_landmarker = mp.tasks.vision.HandLandmarker.create_from_options(
-                hand_opts
-            )
-            self._hand_backend = "tasks"
-        except Exception:
-            if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
-                try:
-                    self._solution_hands = mp.solutions.hands.Hands(
-                        static_image_mode=False,
-                        max_num_hands=2,
-                        model_complexity=0,
-                        min_detection_confidence=HAND_MIN_DETECTION_CONF,
-                        min_tracking_confidence=HAND_MIN_TRACKING_CONF,
-                    )
-                    self._hand_backend = "solutions"
-                except Exception:
-                    self._hand_backend = None
 
     def start(self) -> None:
         """Start the background capture/segmentation thread (if not already running)."""
@@ -491,7 +578,7 @@ class SilhouetteSegmenter:
         self._thread.start()
 
     def _capture_loop(self) -> None:
-        """Continuously grab webcam frames, mirror them, segment, and track pose/hands."""
+        """Continuously grab webcam frames, mirror them, and run staggered inference."""
         consecutive_failures = 0
         while not self._stop_event.is_set():
             cap = self._cap
@@ -522,85 +609,84 @@ class SilhouetteSegmenter:
                 break
 
     def _run_mediapipe_frame(
-        self, small_rgb: np.ndarray
+        self,
+        pose_rgb: np.ndarray,
+        seg_rgb: np.ndarray,
+        run_seg: bool = True,
     ) -> tuple[
-        np.ndarray,
+        Optional[np.ndarray],
         Optional[tuple[float, float]],
         dict[int, tuple[float, float]],
-        list[HandState],
+        tuple[
+            Optional[tuple[float, float]],
+            Optional[tuple[float, float]],
+            Optional[float],
+        ],
     ]:
-        """Run Selfie Segmentation + Pose + Hands on small_rgb."""
+        """Run Pose every frame (320x180) and Selfie Segmentation staggered (256x144)."""
         shoulders_chest: Optional[tuple[float, float]] = None
         raw_joints: dict[int, tuple[float, float]] = {}
-        raw_hands: list[HandState] = []
+        raw_pose_hands: tuple[
+            Optional[tuple[float, float]],
+            Optional[tuple[float, float]],
+            Optional[float],
+        ] = (None, None, None)
+        conf: Optional[np.ndarray] = None
 
         with self._seg_lock:
             ts_ms = max(int(time.monotonic() * 1000), self._last_ts_ms + 1)
             self._last_ts_ms = ts_ms
 
-            mp_image: Optional[mp.Image] = None
-            if (
-                self._backend == "tasks"
-                or self._pose_backend == "tasks"
-                or self._hand_backend == "tasks"
-            ):
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=small_rgb)
-
-            # 1. Selfie Segmentation
-            if self._backend == "tasks" and self._task_segmenter is not None:
-                assert mp_image is not None
-                result = self._task_segmenter.segment_for_video(mp_image, ts_ms)
-                masks = result.confidence_masks
-                if not masks:
-                    conf = np.zeros((self._seg_h, self._seg_w), dtype=np.float32)
+            # 1. Selfie Segmentation (runs every SEG_FRAME_STRIDE frames at 256x144)
+            if run_seg:
+                if self._backend == "tasks" and self._task_segmenter is not None:
+                    seg_mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=seg_rgb)
+                    result = self._task_segmenter.segment_for_video(seg_mp_img, ts_ms)
+                    masks = result.confidence_masks
+                    if not masks:
+                        conf = np.zeros((self._seg_h, self._seg_w), dtype=np.float32)
+                    else:
+                        person_idx = 1 if len(masks) >= 2 else 0
+                        conf = (
+                            masks[person_idx]
+                            .numpy_view()
+                            .squeeze()
+                            .astype(np.float32, copy=True)
+                        )
+                elif (
+                    self._backend == "solutions"
+                    and self._solution_segmenter is not None
+                ):
+                    result = self._solution_segmenter.process(seg_rgb)
+                    if result.segmentation_mask is None:
+                        conf = np.zeros((self._seg_h, self._seg_w), dtype=np.float32)
+                    else:
+                        conf = result.segmentation_mask.astype(np.float32, copy=True)
                 else:
-                    person_idx = 1 if len(masks) >= 2 else 0
-                    conf = (
-                        masks[person_idx]
-                        .numpy_view()
-                        .squeeze()
-                        .astype(np.float32, copy=True)
-                    )
-            elif self._backend == "solutions" and self._solution_segmenter is not None:
-                result = self._solution_segmenter.process(small_rgb)
-                if result.segmentation_mask is None:
-                    conf = np.zeros((self._seg_h, self._seg_w), dtype=np.float32)
-                else:
-                    conf = result.segmentation_mask.astype(np.float32, copy=True)
-            else:
-                raise RuntimeError("Backend de MediaPipe no inicializado.")
+                    raise RuntimeError("Backend de MediaPipe no inicializado.")
 
-            # 2. Lightweight Pose Landmarker (chest + limbs)
+            # 2. Pose Landmarker (runs EVERY frame at 320x180 for zero-lag Core + Hands)
             pose_lms: Optional[Sequence[Any]] = None
             if self._pose_backend == "tasks" and self._pose_landmarker is not None:
-                assert mp_image is not None
-                pose_res = self._pose_landmarker.detect_for_video(mp_image, ts_ms)
+                pose_mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=pose_rgb)
+                pose_res = self._pose_landmarker.detect_for_video(pose_mp_img, ts_ms)
                 if pose_res.pose_landmarks:
                     pose_lms = pose_res.pose_landmarks[0]
             elif self._pose_backend == "solutions" and self._solution_pose is not None:
-                pose_res = self._solution_pose.process(small_rgb)
+                pose_res = self._solution_pose.process(pose_rgb)
                 if pose_res.pose_landmarks is not None:
                     pose_lms = pose_res.pose_landmarks.landmark
 
-            if pose_lms is not None and len(pose_lms) > 28:
-                shoulders_chest = self._chest_from_landmarks(pose_lms[11], pose_lms[12])
-                raw_joints = self._extract_limb_joints(pose_lms)
-
-            # 3. Lightweight Hands Landmarker (2 hands + fist gesture)
-            if self._hand_backend == "tasks" and self._hand_landmarker is not None:
-                assert mp_image is not None
-                hand_res = self._hand_landmarker.detect_for_video(mp_image, ts_ms)
-                raw_hands = self._extract_hands_from_result(
-                    hand_res.hand_landmarks, hand_res.handedness
-                )
-            elif self._hand_backend == "solutions" and self._solution_hands is not None:
-                hand_res = self._solution_hands.process(small_rgb)
-                if hand_res.multi_hand_landmarks:
-                    raw_hands = self._extract_hands_from_solutions(
-                        hand_res.multi_hand_landmarks, hand_res.multi_handedness
+            if pose_lms is not None:
+                if len(pose_lms) > 12:
+                    shoulders_chest = self._chest_from_landmarks(
+                        pose_lms[11], pose_lms[12]
                     )
+                if len(pose_lms) > 28:
+                    raw_joints = self._extract_limb_joints(pose_lms)
+                raw_pose_hands = extract_pose_hands(pose_lms)
 
-        return conf, shoulders_chest, raw_joints, raw_hands
+        return conf, shoulders_chest, raw_joints, raw_pose_hands
 
     def _to_virtual_xy(self, nx: float, ny: float) -> tuple[float, float]:
         """Map normalized [0..1] camera coords into virtual 1280x720 bounds."""
@@ -615,94 +701,15 @@ class SilhouetteSegmenter:
         for idx in _LIMB_JOINT_INDICES:
             if idx >= len(pose_lms):
                 continue
-            lm = pose_lms[idx]
-            vis = getattr(lm, "visibility", 1.0)
-            vis_val = float(1.0 if vis is None else vis)
-            if vis_val < LIMB_MIN_VISIBILITY:
+            coords = _is_valid_pose_lm(pose_lms[idx], LIMB_MIN_VISIBILITY)
+            if coords is None:
                 continue
-            nx, ny = _landmark_xy(lm)
-            if -0.10 <= nx <= 1.10 and -0.10 <= ny <= 1.10:
-                vx, vy = self._to_virtual_xy(nx, ny)
-                joints[idx] = (
-                    float(np.clip(vx, 0.0, self._disp_w)),
-                    float(np.clip(vy, 0.0, self._disp_h)),
-                )
+            vx, vy = self._to_virtual_xy(coords[0], coords[1])
+            joints[idx] = (
+                float(np.clip(vx, 0.0, self._disp_w)),
+                float(np.clip(vy, 0.0, self._disp_h)),
+            )
         return joints
-
-    def _extract_hands_from_result(
-        self,
-        hand_landmarks_list: Optional[Sequence[Sequence[Any]]],
-        handedness_list: Optional[Sequence[Sequence[Any]]],
-    ) -> list[HandState]:
-        """Parse MediaPipe Tasks HandLandmarkerResult into smoothed HandState inputs."""
-        if not hand_landmarks_list:
-            return []
-
-        hands: list[HandState] = []
-        used_ids: set[str] = set()
-        for idx, lms in enumerate(hand_landmarks_list):
-            if not lms or len(lms) < 21:
-                continue
-            label = f"Hand{idx}"
-            conf = 1.0
-            if handedness_list and idx < len(handedness_list) and handedness_list[idx]:
-                cat = handedness_list[idx][0]
-                label = str(getattr(cat, "category_name", label) or label)
-                conf = float(getattr(cat, "score", 1.0))
-            if label in used_ids:
-                label = f"{label}_{idx}"
-            used_ids.add(label)
-
-            px_sum = 0.0
-            py_sum = 0.0
-            for p_idx in _PALM_INDICES:
-                nx, ny = _landmark_xy(lms[p_idx])
-                px_sum += nx
-                py_sum += ny
-            vx, vy = self._to_virtual_xy(
-                px_sum / len(_PALM_INDICES), py_sum / len(_PALM_INDICES)
-            )
-            vx = float(np.clip(vx, 8.0, self._disp_w - 8.0))
-            vy = float(np.clip(vy, 8.0, self._disp_h - 8.0))
-
-            hands.append(
-                HandState(
-                    hand_id=label,
-                    pos=(vx, vy),
-                    is_fist=detect_fist(lms),
-                    confidence=conf,
-                )
-            )
-        return hands
-
-    def _extract_hands_from_solutions(
-        self,
-        multi_landmarks: Sequence[Any],
-        multi_handedness: Optional[Sequence[Any]],
-    ) -> list[HandState]:
-        """Fallback parser for legacy mp.solutions.hands."""
-        lms_lists = [list(hl.landmark) for hl in multi_landmarks]
-        hand_cats: list[list[Any]] = []
-        if multi_handedness:
-            for mh in multi_handedness:
-                if mh.classification:
-                    c = mh.classification[0]
-                    # Legacy solutions classification uses .label instead of .category_name
-                    hand_cats.append(
-                        [
-                            type(
-                                "_Cat",
-                                (),
-                                {
-                                    "category_name": getattr(c, "label", "Hand"),
-                                    "score": getattr(c, "score", 1.0),
-                                },
-                            )()
-                        ]
-                    )
-                else:
-                    hand_cats.append([])
-        return self._extract_hands_from_result(lms_lists, hand_cats)
 
     def _update_limb_smoothing(
         self, raw_joints: dict[int, tuple[float, float]]
@@ -738,48 +745,100 @@ class SilhouetteSegmenter:
         self._limb_joints = joints
         return segments, joints
 
-    def _update_hand_smoothing(self, raw_hands: Sequence[HandState]) -> list[HandState]:
-        """Smooth hand positions and preserve tracking across brief detection dropouts."""
-        seen_ids: set[str] = set()
-        for h in raw_hands:
-            seen_ids.add(h.hand_id)
-            if h.hand_id in self._hand_smooth:
-                prev = self._hand_smooth[h.hand_id]
-                sx = prev.pos[0] + HAND_LERP_ALPHA * (h.pos[0] - prev.pos[0])
-                sy = prev.pos[1] + HAND_LERP_ALPHA * (h.pos[1] - prev.pos[1])
-                self._hand_smooth[h.hand_id] = HandState(
-                    hand_id=h.hand_id,
-                    pos=(sx, sy),
-                    is_fist=h.is_fist,
-                    confidence=h.confidence,
-                )
-            else:
-                self._hand_smooth[h.hand_id] = HandState(
-                    hand_id=h.hand_id,
-                    pos=h.pos,
-                    is_fist=h.is_fist,
-                    confidence=h.confidence,
-                )
-            self._hand_miss_counts[h.hand_id] = 0
+    def _update_pose_hands_smoothing(
+        self,
+        raw_pose_hands: tuple[
+            Optional[tuple[float, float]],
+            Optional[tuple[float, float]],
+            Optional[float],
+        ],
+    ) -> list[HandState]:
+        """Smooth Left/Right Pose hand positions and evaluate two-hands-joined grab hysteresis."""
+        raw_left_norm, raw_right_norm, raw_norm_dist = raw_pose_hands
+        side_inputs = {"Left": raw_left_norm, "Right": raw_right_norm}
 
-        stale: list[str] = []
-        for hid in list(self._hand_smooth.keys()):
-            if hid not in seen_ids:
-                miss = self._hand_miss_counts.get(hid, 0) + 1
-                self._hand_miss_counts[hid] = miss
+        for side, norm_xy in side_inputs.items():
+            if norm_xy is not None:
+                vx, vy = self._to_virtual_xy(norm_xy[0], norm_xy[1])
+                vx = float(np.clip(vx, 8.0, self._disp_w - 8.0))
+                vy = float(np.clip(vy, 8.0, self._disp_h - 8.0))
+                if side not in self._hand_smooth:
+                    self._hand_smooth[side] = HandState(side, (vx, vy), self._hands_joined, 1.0)
+                    self._hand_vel[side] = (0.0, 0.0)
+                else:
+                    prev = self._hand_smooth[side]
+                    dist = math.hypot(vx - prev.pos[0], vy - prev.pos[1])
+                    alpha = min(0.98, HAND_LERP_ALPHA + dist / 240.0)
+                    sx = prev.pos[0] + alpha * (vx - prev.pos[0])
+                    sy = prev.pos[1] + alpha * (vy - prev.pos[1])
+                    ovx, ovy = self._hand_vel.get(side, (0.0, 0.0))
+                    self._hand_vel[side] = (
+                        0.5 * ovx + 0.5 * (sx - prev.pos[0]),
+                        0.5 * ovy + 0.5 * (sy - prev.pos[1]),
+                    )
+                    self._hand_smooth[side] = HandState(side, (sx, sy), self._hands_joined, 1.0)
+                self._hand_miss_counts[side] = 0
+            elif side in self._hand_smooth:
+                miss = self._hand_miss_counts.get(side, 0) + 1
+                self._hand_miss_counts[side] = miss
                 if miss >= HAND_LOST_GRACE_FRAMES:
-                    stale.append(hid)
-        for hid in stale:
-            self._hand_smooth.pop(hid, None)
-            self._hand_miss_counts.pop(hid, None)
+                    self._hand_smooth.pop(side, None)
+                    self._hand_miss_counts.pop(side, None)
+                    self._hand_vel.pop(side, None)
+                else:
+                    t = self._hand_smooth[side]
+                    vx, vy = self._hand_vel.get(side, (0.0, 0.0))
+                    decay = 0.75 ** miss
+                    nx = float(np.clip(t.pos[0] + vx * decay, 8.0, self._disp_w - 8.0))
+                    ny = float(np.clip(t.pos[1] + vy * decay, 8.0, self._disp_h - 8.0))
+                    self._hand_smooth[side] = HandState(side, (nx, ny), self._hands_joined, 0.85)
+
+        if "Left" in self._hand_smooth and "Right" in self._hand_smooth:
+            lx, ly = self._hand_smooth["Left"].pos
+            rx, ry = self._hand_smooth["Right"].pos
+            self._grab_pos = (0.5 * (lx + rx), 0.5 * (ly + ry))
+
+            _, _, bw, bh = self.get_silhouette_bounds()
+            dx_n = (lx - rx) / max(1.0, float(bw))
+            dy_n = (ly - ry) / max(1.0, float(bh))
+            smooth_dist = math.hypot(dx_n, dy_n * _ASPECT_Y_SCALE)
+            eff_dist = (
+                min(smooth_dist, raw_norm_dist)
+                if raw_norm_dist is not None
+                else smooth_dist
+            )
+            self._hands_norm_dist = eff_dist
+
+            if not self._hands_joined:
+                self._join_exit_cnt = 0
+                if eff_dist <= HANDS_JOIN_DIST_NORM:
+                    self._join_enter_cnt += 1
+                    if self._join_enter_cnt >= HANDS_JOIN_ENTER_FRAMES:
+                        self._hands_joined = True
+                        self._join_enter_cnt = 0
+                else:
+                    self._join_enter_cnt = 0
+            else:
+                self._join_enter_cnt = 0
+                if eff_dist >= HANDS_RELEASE_DIST_NORM:
+                    self._join_exit_cnt += 1
+                    if self._join_exit_cnt >= HANDS_JOIN_EXIT_FRAMES:
+                        self._hands_joined = False
+                        self._join_exit_cnt = 0
+                else:
+                    self._join_exit_cnt = 0
+        else:
+            self._grab_pos = None
+            self._hands_norm_dist = None
+            self._join_enter_cnt = 0
+            if self._hands_joined:
+                self._join_exit_cnt += 1
+                if self._join_exit_cnt >= HANDS_JOIN_EXIT_FRAMES:
+                    self._hands_joined = False
+                    self._join_exit_cnt = 0
 
         self._hands = [
-            HandState(
-                hand_id=hs.hand_id,
-                pos=hs.pos,
-                is_fist=hs.is_fist,
-                confidence=hs.confidence,
-            )
+            HandState(hs.hand_id, hs.pos, self._hands_joined, hs.confidence)
             for hs in self._hand_smooth.values()
         ]
         return self._hands
@@ -845,7 +904,7 @@ class SilhouetteSegmenter:
         pose_target: Optional[tuple[float, float]],
         placed_mask: np.ndarray,
     ) -> tuple[tuple[float, float], str]:
-        """3-tier tracking (Pose -> Mask Centroid -> Memory) with Lerp smoothing."""
+        """3-tier tracking (Pose -> Mask Centroid -> Memory) with adaptive Lerp."""
         target: Optional[tuple[float, float]] = None
         source = "memory"
 
@@ -867,74 +926,111 @@ class SilhouetteSegmenter:
                 self._core_y = ty
                 self._core_locked = True
             else:
-                self._core_x += CORE_LERP_ALPHA * (tx - self._core_x)
-                self._core_y += CORE_LERP_ALPHA * (ty - self._core_y)
+                dx = tx - self._core_x
+                dy = ty - self._core_y
+                alpha = compute_adaptive_core_alpha(math.hypot(dx, dy))
+                self._core_x += alpha * dx
+                self._core_y += alpha * dy
 
         self._tracking_source = source
         self._core_trail.append((self._core_x, self._core_y))
         return (self._core_x, self._core_y), source
 
     def _compute_edges_and_glow(self, mask_small: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Compute clean neon edge and soft outer halo at internal resolution."""
-        dilated = cv2.dilate(mask_small, self._edge_kernel, iterations=2)
+        """Compute lightweight neon edge and halo at internal 256x144 resolution."""
+        dilated = cv2.dilate(mask_small, self._edge_kernel, iterations=1)
         edge_small = cv2.morphologyEx(mask_small, cv2.MORPH_GRADIENT, self._edge_kernel)
         glow_ring = cv2.subtract(dilated, mask_small)
-        glow_small = cv2.GaussianBlur(glow_ring, (11, 11), 0)
+        glow_small = cv2.GaussianBlur(glow_ring, (7, 7), 0)
         return edge_small, glow_small
 
     def process_frame(
         self, frame_bgr: np.ndarray, flip: bool = True
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Synchronously process a BGR frame and update silhouette, limbs, hands, and core."""
+        """Synchronously process a BGR frame (Pose every frame, Seg every Nth frame)."""
+        pose_bgr = _aspect_fill_resize(frame_bgr, self._pose_w, self._pose_h)
         if flip:
-            frame_bgr = cv2.flip(frame_bgr, 1)
-
-        small_bgr = _aspect_fill_resize(frame_bgr, self._seg_w, self._seg_h)
-        small_rgb = np.ascontiguousarray(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB))
+            pose_bgr = cv2.flip(pose_bgr, 1)
+        pose_rgb = np.ascontiguousarray(cv2.cvtColor(pose_bgr, cv2.COLOR_BGR2RGB))
+        seg_rgb = np.ascontiguousarray(
+            cv2.resize(pose_rgb, (self._seg_w, self._seg_h), interpolation=cv2.INTER_LINEAR)
+        )
 
         if self._backend is None:
             self._init_mediapipe()
 
-        conf, pose_target, raw_joints, raw_hands = self._run_mediapipe_frame(small_rgb)
-        if conf.shape != (self._seg_h, self._seg_w):
-            conf = cv2.resize(
-                conf, (self._seg_w, self._seg_h), interpolation=cv2.INTER_LINEAR
-            )
-
-        if self._prev_conf is None:
-            smooth = conf
-        else:
-            smooth = self._alpha * conf + (1.0 - self._alpha) * self._prev_conf
-        self._prev_conf = smooth
-
-        raw_mask = (smooth >= self._threshold).astype(np.uint8) * 255
-        raw_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_OPEN, self._morph_kernel)
-        raw_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, self._morph_kernel)
-        # Light dilation + Gaussian smoothing preserves fast-moving thin arms and hands
-        raw_mask = cv2.dilate(raw_mask, self._morph_kernel, iterations=1)
-        raw_mask = cv2.GaussianBlur(raw_mask, (5, 5), 0)
-        raw_mask = np.where(raw_mask > 110, np.uint8(255), np.uint8(0))
-
-        mask_small, placed_rgb, raw_coverage = self._place_scaled_silhouette(
-            raw_mask, small_rgb
+        run_seg = (self._frame_count % max(1, SEG_FRAME_STRIDE) == 0) or (
+            self._prev_conf is None
         )
-        edge_small, glow_small = self._compute_edges_and_glow(mask_small)
+        self._frame_count += 1
+
+        conf, pose_target, raw_joints, raw_pose_hands = self._run_mediapipe_frame(
+            pose_rgb, seg_rgb, run_seg=run_seg
+        )
+
+        new_mask = False
+        if conf is not None:
+            if conf.shape != (self._seg_h, self._seg_w):
+                conf = cv2.resize(
+                    conf, (self._seg_w, self._seg_h), interpolation=cv2.INTER_LINEAR
+                )
+
+            if self._prev_conf is None:
+                smooth = conf
+            else:
+                smooth = self._alpha * conf + (1.0 - self._alpha) * self._prev_conf
+            self._prev_conf = smooth
+
+            raw_mask = (smooth >= self._threshold).astype(np.uint8) * 255
+            raw_mask = cv2.morphologyEx(
+                raw_mask, cv2.MORPH_CLOSE, self._morph_kernel, iterations=1
+            )
+            raw_mask = cv2.dilate(raw_mask, self._morph_kernel, iterations=1)
+            raw_mask = cv2.GaussianBlur(raw_mask, (5, 5), 0)
+            raw_mask = np.where(raw_mask > 110, np.uint8(255), np.uint8(0))
+
+            mask_small, placed_rgb, raw_coverage = self._place_scaled_silhouette(
+                raw_mask, seg_rgb
+            )
+            edge_small, glow_small = self._compute_edges_and_glow(mask_small)
+            new_mask = True
+        else:
+            placed_rgb = self._place_scaled_rgb(seg_rgb)
+            mask_small = self._mask_small
+            edge_small = self._edge_small
+            glow_small = self._glow_small
+            raw_coverage = self._raw_coverage
+
+        now = time.perf_counter()
+        self._capture_timestamps.append(now)
+        if len(self._capture_timestamps) >= 2:
+            span = self._capture_timestamps[-1] - self._capture_timestamps[0]
+            cap_fps = (
+                (len(self._capture_timestamps) - 1) / span if span > 1e-4 else self._capture_fps
+            )
+        else:
+            cap_fps = self._capture_fps
 
         with self._lock:
             self._apply_core_target(pose_target, mask_small)
             self._update_limb_smoothing(raw_joints)
-            self._update_hand_smoothing(raw_hands)
+            self._update_pose_hands_smoothing(raw_pose_hands)
             self._frame_rgb_small = placed_rgb
-            self._mask_small = mask_small
-            self._edge_small = edge_small
-            self._glow_small = glow_small
-            self._raw_coverage = raw_coverage
+            self._bg_seq += 1
+            if new_mask:
+                self._mask_small = mask_small
+                self._edge_small = edge_small
+                self._glow_small = glow_small
+                self._raw_coverage = raw_coverage
+                self._mask_seq += 1
+            self._capture_fps = cap_fps
+            self._last_capture_ts = now
             self._has_frame = True
 
         return mask_small, placed_rgb
 
     # ------------------------------------------------------------------
-    # Demo mode synthetic silhouette & hand controls (for --demo without webcam)
+    # Demo mode synthetic silhouette & two-hands controls (--demo)
     # ------------------------------------------------------------------
     def set_demo_signal_lost(self, lost: bool) -> None:
         """Simulate camera obstruction in --demo mode to test Tier-3 memory fallback."""
@@ -944,20 +1040,24 @@ class SilhouetteSegmenter:
             self._demo_signal_lost = bool(lost)
         self._update_demo_frame()
 
-    def set_demo_fist(self, closed: bool) -> None:
-        """Open or close the synthetic demo hand fist."""
+    def set_demo_grab(self, active: bool) -> None:
+        """Join or separate the two synthetic hands in --demo mode."""
         if not self.demo_mode:
             return
         with self._lock:
-            self._demo_fist = bool(closed)
+            self._demo_grab = bool(active)
         self._update_demo_frame()
 
+    def set_demo_fist(self, closed: bool) -> None:
+        """Compatibility alias for `set_demo_grab`."""
+        self.set_demo_grab(closed)
+
     def set_demo_hand_pos(self, norm_x: float, norm_y: float) -> None:
-        """Move the synthetic demo hand cursor to normalized virtual coordinates."""
+        """Move the synthetic demo two-hand midpoint to normalized virtual coordinates."""
         if not self.demo_mode:
             return
         with self._lock:
-            self._demo_hand_x = float(np.clip(norm_x, 0.02, 0.98))
+            self._demo_hand_x = float(np.clip(norm_x, 0.04, 0.96))
             self._demo_hand_y = float(np.clip(norm_y, 0.05, 0.95))
         self._update_demo_frame()
 
@@ -998,7 +1098,7 @@ class SilhouetteSegmenter:
         self._update_demo_frame()
 
     def _update_demo_frame(self) -> None:
-        """Rasterize synthetic silhouette, limbs, chest core, and demo hand."""
+        """Rasterize synthetic silhouette, limbs, chest core, and two demo hands."""
         with self._lock:
             nx = self._demo_x
             ny = self._demo_y
@@ -1006,13 +1106,12 @@ class SilhouetteSegmenter:
             signal_lost = self._demo_signal_lost
             hand_nx = self._demo_hand_x
             hand_ny = self._demo_hand_y
-            demo_fist = self._demo_fist
+            demo_grab = self._demo_grab
             hands_override = self._demo_hands_override
 
         mask = np.zeros((self._seg_h, self._seg_w), dtype=np.uint8)
         pose_target: Optional[tuple[float, float]] = None
         raw_joints: dict[int, tuple[float, float]] = {}
-        raw_hands: list[HandState] = []
 
         if not signal_lost:
             cx = int(nx * self._seg_w)
@@ -1022,18 +1121,18 @@ class SilhouetteSegmenter:
             scale = 0.64 if crouch else 1.0
             body_h = int(self._seg_h * 0.56 * scale)
             top_y = max(4, feet_y - body_h)
-            torso_w = max(14, int(self._seg_w * (0.068 if crouch else 0.058)))
+            torso_w = max(8, int(self._seg_w * (0.068 if crouch else 0.058)))
 
-            head_r = max(10, int(self._seg_h * 0.085))
+            head_r = max(6, int(self._seg_h * 0.085))
             head_y = top_y + head_r
             cv2.circle(mask, (cx, head_y), head_r, 255, -1)
 
-            neck_top = head_y + head_r - 3
-            shoulder_y = neck_top + max(6, int(body_h * 0.08))
+            neck_top = head_y + head_r - 2
+            shoulder_y = neck_top + max(4, int(body_h * 0.08))
             cv2.rectangle(
                 mask,
                 (cx - head_r // 2, neck_top),
-                (cx + head_r // 2, shoulder_y + 4),
+                (cx + head_r // 2, shoulder_y + 3),
                 255,
                 -1,
             )
@@ -1051,8 +1150,8 @@ class SilhouetteSegmenter:
             cv2.fillPoly(mask, [torso_pts], 255)
             cv2.ellipse(
                 mask,
-                (cx, shoulder_y + 4),
-                (torso_w, max(6, int(head_r * 0.55))),
+                (cx, shoulder_y + 3),
+                (torso_w, max(4, int(head_r * 0.55))),
                 0,
                 0,
                 360,
@@ -1060,24 +1159,24 @@ class SilhouetteSegmenter:
                 -1,
             )
 
-            arm_thick = max(8, int(torso_w * 0.44))
+            arm_thick = max(5, int(torso_w * 0.44))
             arm_span_x = int(torso_w * (1.75 if not crouch else 1.55))
             arm_end_y = hip_y + (0 if crouch else int(body_h * 0.08))
-            l_sh = (cx - torso_w + 3, shoulder_y + 6)
-            r_sh = (cx + torso_w - 3, shoulder_y + 6)
-            l_el = ((l_sh[0] + cx - arm_span_x) // 2, (l_sh[1] + arm_end_y) // 2 + 4)
-            r_el = ((r_sh[0] + cx + arm_span_x) // 2, (r_sh[1] + arm_end_y) // 2 + 4)
+            l_sh = (cx - torso_w + 2, shoulder_y + 4)
+            r_sh = (cx + torso_w - 2, shoulder_y + 4)
+            l_el = ((l_sh[0] + cx - arm_span_x) // 2, (l_sh[1] + arm_end_y) // 2 + 2)
+            r_el = ((r_sh[0] + cx + arm_span_x) // 2, (r_sh[1] + arm_end_y) // 2 + 2)
             l_wr = (cx - arm_span_x, arm_end_y)
             r_wr = (cx + arm_span_x, arm_end_y)
             cv2.line(mask, l_sh, l_wr, 255, arm_thick)
             cv2.line(mask, r_sh, r_wr, 255, arm_thick)
 
-            leg_thick = max(10, int(torso_w * 0.50))
+            leg_thick = max(6, int(torso_w * 0.50))
             leg_dx = int(torso_w * 0.48)
-            l_hip = (cx - leg_dx, hip_y - 4)
-            r_hip = (cx + leg_dx, hip_y - 4)
-            l_ank = (cx - leg_dx - 5, feet_y)
-            r_ank = (cx + leg_dx + 5, feet_y)
+            l_hip = (cx - leg_dx, hip_y - 2)
+            r_hip = (cx + leg_dx, hip_y - 2)
+            l_ank = (cx - leg_dx - 3, feet_y)
+            r_ank = (cx + leg_dx + 3, feet_y)
             l_kne = ((l_hip[0] + l_ank[0]) // 2, (l_hip[1] + l_ank[1]) // 2)
             r_kne = ((r_hip[0] + r_ank[0]) // 2, (r_hip[1] + r_ank[1]) // 2)
             cv2.line(mask, l_hip, l_ank, 255, leg_thick)
@@ -1109,23 +1208,12 @@ class SilhouetteSegmenter:
                 28: to_v(r_ank),
             }
 
-            if hands_override is not None:
-                raw_hands = list(hands_override)
-            else:
-                raw_hands = [
-                    HandState(
-                        hand_id="Right",
-                        pos=(hand_nx * self._disp_w, hand_ny * self._disp_h),
-                        is_fist=demo_fist,
-                        confidence=1.0,
-                    )
-                ]
-
         mask_small, placed_rgb, raw_coverage = self._place_scaled_silhouette(
             mask, self._demo_bg_small
         )
         edge_small, glow_small = self._compute_edges_and_glow(mask_small)
 
+        now = time.perf_counter()
         with self._lock:
             self._apply_core_target(pose_target, mask_small)
             if signal_lost:
@@ -1135,20 +1223,56 @@ class SilhouetteSegmenter:
                 self._limb_joints = []
                 self._hand_smooth.clear()
                 self._hand_miss_counts.clear()
+                self._hand_vel.clear()
                 self._hands = []
+                self._hands_joined = False
+                self._grab_pos = None
+                self._hands_norm_dist = None
             else:
                 self._update_limb_smoothing(raw_joints)
+                self._hand_smooth.clear()
+                self._hand_miss_counts.clear()
+                self._hand_vel.clear()
                 if hands_override is not None:
-                    self._hand_smooth.clear()
-                    self._hand_miss_counts.clear()
                     self._hands = list(hands_override)
+                    joined_flag = any(h.is_joined for h in self._hands)
+                    if len(self._hands) >= 2:
+                        p0, p1 = self._hands[0].pos, self._hands[1].pos
+                        self._grab_pos = (0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]))
+                        dx_n = (p0[0] - p1[0]) / max(1.0, float(self._disp_w))
+                        dy_n = (p0[1] - p1[1]) / max(1.0, float(self._disp_h))
+                        dist_n = math.hypot(dx_n, dy_n * _ASPECT_Y_SCALE)
+                        self._hands_norm_dist = dist_n
+                        self._hands_joined = joined_flag or (dist_n <= HANDS_JOIN_DIST_NORM)
+                    elif len(self._hands) == 1:
+                        self._grab_pos = self._hands[0].pos if joined_flag else None
+                        self._hands_norm_dist = 0.0 if joined_flag else None
+                        self._hands_joined = joined_flag
+                    else:
+                        self._grab_pos = None
+                        self._hands_norm_dist = None
+                        self._hands_joined = False
                 else:
-                    self._update_hand_smoothing(raw_hands)
+                    mx = float(np.clip(hand_nx * self._disp_w, 18.0, self._disp_w - 18.0))
+                    my = float(np.clip(hand_ny * self._disp_h, 18.0, self._disp_h - 18.0))
+                    offset = 8.0 if demo_grab else 110.0
+                    lx = float(np.clip(mx - offset, 8.0, self._disp_w - 8.0))
+                    rx = float(np.clip(mx + offset, 8.0, self._disp_w - 8.0))
+                    self._hands_joined = bool(demo_grab)
+                    self._grab_pos = (0.5 * (lx + rx), my)
+                    self._hands_norm_dist = abs(rx - lx) / max(1.0, float(self._disp_w))
+                    self._hands = [
+                        HandState("Left", (lx, my), self._hands_joined, 1.0),
+                        HandState("Right", (rx, my), self._hands_joined, 1.0),
+                    ]
             self._frame_rgb_small = placed_rgb
             self._mask_small = mask_small
             self._edge_small = edge_small
             self._glow_small = glow_small
             self._raw_coverage = raw_coverage
+            self._mask_seq += 1
+            self._bg_seq += 1
+            self._last_capture_ts = now
             self._has_frame = True
             self._camera_ok = True
 
@@ -1156,13 +1280,15 @@ class SilhouetteSegmenter:
         self,
         show_camera_bg: bool = True,
         tint_mode: str = "normal",
+        pure_black: bool = False,
     ) -> TrackingFrame:
-        """Return latest stylized silhouette, binary mask, core, limbs, and hands."""
+        """Return latest stylized silhouette (upscaled 256x144->1280x720), Core, Limbs & Hands."""
+        if pure_black:
+            show_camera_bg = False
+
         with self._lock:
-            frame_small = self._frame_rgb_small.copy()
-            mask_small = self._mask_small.copy()
-            edge_small = self._edge_small.copy()
-            glow_small = self._glow_small.copy()
+            mask_seq = self._mask_seq
+            bg_seq = self._bg_seq
             raw_coverage = self._raw_coverage
             has_frame = self._has_frame
             camera_ok = self._camera_ok
@@ -1171,17 +1297,46 @@ class SilhouetteSegmenter:
             tracking_source = self._tracking_source
             core_trail = list(self._core_trail)
             hands = [
-                HandState(h.hand_id, h.pos, h.is_fist, h.confidence)
+                HandState(h.hand_id, h.pos, h.is_joined, h.confidence)
                 for h in self._hands
             ]
             limb_segments = list(self._limb_segments)
             limb_joints = list(self._limb_joints)
+            hands_joined = self._hands_joined
+            grab_pos = self._grab_pos
+            hands_norm_dist = self._hands_norm_dist
+            cap_fps = self._capture_fps
+            last_ts = self._last_capture_ts
+
+            eff_bg_seq = bg_seq if show_camera_bg else 0
+            frame_cache_hit = (
+                has_frame
+                and self._cached_frame_key
+                == (mask_seq, eff_bg_seq, show_camera_bg, tint_mode, pure_black)
+                and self._cached_frame_data is not None
+            )
+            mask_cache_hit = (
+                has_frame
+                and self._cached_mask_key == (mask_seq, tint_mode)
+                and self._cached_mask_data is not None
+            )
+            frame_small = None if frame_cache_hit or not show_camera_bg else self._frame_rgb_small.copy()
+            mask_small = None if mask_cache_hit else self._mask_small.copy()
+            edge_small = None if mask_cache_hit else self._edge_small.copy()
+            glow_small = None if mask_cache_hit else self._glow_small.copy()
+
+        if not self.demo_mode and last_ts > 0.0 and (time.perf_counter() - last_ts) > 1.5:
+            cap_fps = 0.0
 
         if not has_frame:
             empty_mask = np.zeros((self._disp_h, self._disp_w), dtype=np.uint8)
             return TrackingFrame(
                 binary_mask=empty_mask,
-                stylized_rgb=self._dark_bg_full.copy(),
+                stylized_rgb=(
+                    np.zeros_like(self._dark_bg_full)
+                    if pure_black
+                    else self._dark_bg_full.copy()
+                ),
                 coverage=0.0,
                 camera_ok=camera_ok,
                 error_msg=error_msg,
@@ -1191,17 +1346,62 @@ class SilhouetteSegmenter:
                 hands=hands,
                 limb_segments=limb_segments,
                 limb_joints=limb_joints,
+                hands_joined=hands_joined,
+                grab_pos=grab_pos,
+                hands_norm_dist=hands_norm_dist,
+                capture_fps=cap_fps,
+            )
+
+        if frame_cache_hit and self._cached_frame_data is not None:
+            binary_mask_full, canvas = self._cached_frame_data
+            return TrackingFrame(
+                binary_mask=binary_mask_full,
+                stylized_rgb=canvas,
+                coverage=raw_coverage,
+                camera_ok=camera_ok,
+                error_msg=error_msg,
+                core_pos=core_pos,
+                tracking_source=tracking_source,
+                core_trail=core_trail,
+                hands=hands,
+                limb_segments=limb_segments,
+                limb_joints=limb_joints,
+                hands_joined=hands_joined,
+                grab_pos=grab_pos,
+                hands_norm_dist=hands_norm_dist,
+                capture_fps=cap_fps,
             )
 
         palette = _TINT_PALETTES.get(tint_mode, _TINT_PALETTES["normal"])
 
-        mask_up = cv2.resize(
-            mask_small, (self._disp_w, self._disp_h), interpolation=cv2.INTER_LINEAR
-        )
-        fg = mask_up > 127
-        binary_mask_full = fg.astype(np.uint8) * 255
+        if mask_cache_hit and self._cached_mask_data is not None:
+            binary_mask_full, fg, glow_rgb_full, edge_fg = self._cached_mask_data
+        else:
+            assert mask_small is not None and glow_small is not None and edge_small is not None
+            mask_up = cv2.resize(
+                mask_small, (self._disp_w, self._disp_h), interpolation=cv2.INTER_LINEAR
+            )
+            fg = mask_up > 127
+            binary_mask_full = np.ascontiguousarray(fg.astype(np.uint8) * 255)
+
+            glow_rgb_small = np.clip(
+                glow_small[:, :, None].astype(np.float32) * palette["glow"], 0, 255
+            ).astype(np.uint8)
+            glow_rgb_full = cv2.resize(
+                glow_rgb_small,
+                (self._disp_w, self._disp_h),
+                interpolation=cv2.INTER_LINEAR,
+            )
+
+            edge_up = cv2.resize(
+                edge_small, (self._disp_w, self._disp_h), interpolation=cv2.INTER_LINEAR
+            )
+            edge_fg = edge_up > 85
+            self._cached_mask_key = (mask_seq, tint_mode)
+            self._cached_mask_data = (binary_mask_full, fg, glow_rgb_full, edge_fg)
 
         if show_camera_bg:
+            assert frame_small is not None
             if self._scale < 0.999:
                 bg_small = np.full((self._seg_h, self._seg_w, 3), COLOR_BG, dtype=np.uint8)
                 zone = (
@@ -1224,6 +1424,8 @@ class SilhouetteSegmenter:
             canvas = cv2.resize(
                 bg_small, (self._disp_w, self._disp_h), interpolation=cv2.INTER_LINEAR
             )
+        elif pure_black:
+            canvas = np.zeros_like(self._dark_bg_full)
         else:
             canvas = self._dark_bg_full.copy()
 
@@ -1234,24 +1436,18 @@ class SilhouetteSegmenter:
             else:
                 canvas[fg] = fill_rgb
 
-        glow_rgb_small = np.clip(
-            glow_small[:, :, None].astype(np.float32) * palette["glow"], 0, 255
-        ).astype(np.uint8)
-        glow_rgb_full = cv2.resize(
-            glow_rgb_small, (self._disp_w, self._disp_h), interpolation=cv2.INTER_LINEAR
-        )
         cv2.add(canvas, glow_rgb_full, dst=canvas)
 
-        edge_up = cv2.resize(
-            edge_small, (self._disp_w, self._disp_h), interpolation=cv2.INTER_LINEAR
-        )
-        edge_fg = edge_up > 85
         if np.any(edge_fg):
             canvas[edge_fg] = palette["edge"]
 
+        canvas = np.ascontiguousarray(canvas)
+        self._cached_frame_key = (mask_seq, eff_bg_seq, show_camera_bg, tint_mode, pure_black)
+        self._cached_frame_data = (binary_mask_full, canvas)
+
         return TrackingFrame(
-            binary_mask=np.ascontiguousarray(binary_mask_full),
-            stylized_rgb=np.ascontiguousarray(canvas),
+            binary_mask=binary_mask_full,
+            stylized_rgb=canvas,
             coverage=raw_coverage,
             camera_ok=camera_ok,
             error_msg=error_msg,
@@ -1261,6 +1457,10 @@ class SilhouetteSegmenter:
             hands=hands,
             limb_segments=limb_segments,
             limb_joints=limb_joints,
+            hands_joined=hands_joined,
+            grab_pos=grab_pos,
+            hands_norm_dist=hands_norm_dist,
+            capture_fps=cap_fps,
         )
 
     def get_latest(
@@ -1300,8 +1500,6 @@ class SilhouetteSegmenter:
                 "_solution_segmenter",
                 "_pose_landmarker",
                 "_solution_pose",
-                "_hand_landmarker",
-                "_solution_hands",
             ):
                 obj = getattr(self, attr, None)
                 if obj is not None:
